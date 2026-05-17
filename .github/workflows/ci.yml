@@ -1,0 +1,211 @@
+name: CS 421 CI/CD Pipeline
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  NODE_VERSION: "20"
+  IMAGE_VERSION: v1
+
+jobs:
+  ci:
+    name: Continuous Integration
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run automated tests
+        run: npm test
+
+      - name: Run linter
+        run: npm run lint
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Build frontend Docker image
+        run: docker build -t bodaboda-digital-web:test .
+
+      - name: Build backend Docker image
+        run: docker build -f server/Dockerfile -t bodaboda-digital-api:test .
+
+  publish:
+    name: Build and Publish Docker Images
+    runs-on: ubuntu-latest
+    needs: ci
+    if: github.event_name == 'push'
+
+    outputs:
+      web_image: ${{ steps.images.outputs.web_image }}
+      api_image: ${{ steps.images.outputs.api_image }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare image names
+        id: images
+        run: |
+          namespace="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "web_image=${namespace}-web" >> "$GITHUB_OUTPUT"
+          echo "api_image=${namespace}-api" >> "$GITHUB_OUTPUT"
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push frontend image
+        run: |
+          docker build \
+            -t "${{ steps.images.outputs.web_image }}:latest" \
+            -t "${{ steps.images.outputs.web_image }}:${{ env.IMAGE_VERSION }}" \
+            -t "${{ steps.images.outputs.web_image }}:${{ github.sha }}" \
+            .
+          docker push "${{ steps.images.outputs.web_image }}:latest"
+          docker push "${{ steps.images.outputs.web_image }}:${{ env.IMAGE_VERSION }}"
+          docker push "${{ steps.images.outputs.web_image }}:${{ github.sha }}"
+
+      - name: Build and push backend image
+        run: |
+          docker build \
+            -f server/Dockerfile \
+            -t "${{ steps.images.outputs.api_image }}:latest" \
+            -t "${{ steps.images.outputs.api_image }}:${{ env.IMAGE_VERSION }}" \
+            -t "${{ steps.images.outputs.api_image }}:${{ github.sha }}" \
+            .
+          docker push "${{ steps.images.outputs.api_image }}:latest"
+          docker push "${{ steps.images.outputs.api_image }}:${{ env.IMAGE_VERSION }}"
+          docker push "${{ steps.images.outputs.api_image }}:${{ github.sha }}"
+
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    needs: publish
+    environment:
+      name: staging
+      url: http://localhost:8080
+
+    steps:
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Deploy staging containers
+        run: |
+          docker network create bodaboda-staging
+          docker run -d --name staging-db --network bodaboda-staging \
+            -e POSTGRES_DB=bodaboda \
+            -e POSTGRES_USER=bodaboda \
+            -e POSTGRES_PASSWORD=bodaboda_password \
+            postgres:16-alpine
+          until docker exec staging-db pg_isready -U bodaboda -d bodaboda; do sleep 2; done
+          docker run -d --name staging-api --network bodaboda-staging --network-alias api \
+            -p 4000:4000 \
+            -e PORT=4000 \
+            -e DATABASE_URL=postgres://bodaboda:bodaboda_password@staging-db:5432/bodaboda \
+            -e CLIENT_ORIGIN=http://localhost:8080 \
+            "${{ needs.publish.outputs.api_image }}:${{ github.sha }}"
+          sleep 8
+          docker run -d --name staging-web --network bodaboda-staging \
+            -p 8080:80 \
+            "${{ needs.publish.outputs.web_image }}:${{ github.sha }}"
+
+      - name: Verify staging deployment
+        run: |
+          curl --retry 12 --retry-delay 5 --retry-connrefused http://localhost:4000/api/health
+          curl --retry 12 --retry-delay 5 --retry-connrefused http://localhost:8080/api/health
+          curl --retry 12 --retry-delay 5 --retry-connrefused -I http://localhost:8080
+
+      - name: Collect staging logs for monitoring evidence
+        if: always()
+        run: |
+          echo "===== staging web logs ====="
+          docker logs staging-web || true
+          echo "===== staging api logs ====="
+          docker logs staging-api || true
+          echo "===== staging db logs ====="
+          docker logs staging-db || true
+
+  deploy-production:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs:
+      - publish
+      - deploy-staging
+    environment:
+      name: production
+      url: http://localhost:8081
+
+    steps:
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Deploy production containers
+        run: |
+          docker network create bodaboda-production
+          docker run -d --name production-db --network bodaboda-production \
+            -e POSTGRES_DB=bodaboda \
+            -e POSTGRES_USER=bodaboda \
+            -e POSTGRES_PASSWORD=bodaboda_password \
+            postgres:16-alpine
+          until docker exec production-db pg_isready -U bodaboda -d bodaboda; do sleep 2; done
+          docker run -d --name production-api --network bodaboda-production --network-alias api \
+            -p 4001:4000 \
+            -e PORT=4000 \
+            -e DATABASE_URL=postgres://bodaboda:bodaboda_password@production-db:5432/bodaboda \
+            -e CLIENT_ORIGIN=http://localhost:8081 \
+            "${{ needs.publish.outputs.api_image }}:${{ github.sha }}"
+          sleep 8
+          docker run -d --name production-web --network bodaboda-production \
+            -p 8081:80 \
+            "${{ needs.publish.outputs.web_image }}:${{ github.sha }}"
+
+      - name: Verify production deployment
+        run: |
+          curl --retry 12 --retry-delay 5 --retry-connrefused http://localhost:4001/api/health
+          curl --retry 12 --retry-delay 5 --retry-connrefused http://localhost:8081/api/health
+          curl --retry 12 --retry-delay 5 --retry-connrefused -I http://localhost:8081
+
+      - name: Collect production logs for monitoring evidence
+        if: always()
+        run: |
+          echo "===== production web logs ====="
+          docker logs production-web || true
+          echo "===== production api logs ====="
+          docker logs production-api || true
+          echo "===== production db logs ====="
+          docker logs production-db || true
+
+

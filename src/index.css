@@ -1,0 +1,16 @@
+@import "tailwindcss";
+
+:root {
+  font-family: "Plus Jakarta Sans", Inter, system-ui, sans-serif;
+}
+
+body {
+  margin: 0;
+  background-color: #F7F4EF;
+  color: #123A55;
+}
+
+.leaflet-container {
+  width: 100%;
+  height: 100%;
+}

@@ -1,0 +1,18 @@
+const API_BASE_URL = import.meta.env.VITE_API_URL || "/api";
+
+export const apiFetch = async (path, options = {}) => {
+  const response = await fetch(`${API_BASE_URL}${path}`, {
+    headers: {
+      "Content-Type": "application/json",
+      ...(options.headers || {}),
+    },
+    ...options,
+  });
+
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}));
+    throw new Error(body.error || "API request failed");
+  }
+
+  return response.json();
+};
